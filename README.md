@@ -173,7 +173,7 @@ If the project is configured with bring-your-own Cosmos DB, conversation documen
 your own account and can be dumped directly:
 
 ```bash
-pip install azure-cosmos azure-identity
+pip install azure-cosmos          # azure-identity too, if using AAD
 
 python foundry_cosmos_backup.py discover --account https://<acct>.documents.azure.com:443/
 python foundry_cosmos_backup.py backup   --account <url> --project-id <pid> --out backup.json

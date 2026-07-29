@@ -67,14 +67,10 @@ import time
 from collections import Counter
 
 try:
-    from azure.cosmos import CosmosClient, PartitionKey  # noqa: F401
+    from azure.cosmos import CosmosClient
     from azure.cosmos import exceptions as cosmos_exceptions
-    from azure.identity import DefaultAzureCredential
 except ImportError:  # pragma: no cover - dependency guard
-    print(
-        "missing dependencies; run: pip install azure-cosmos azure-identity",
-        file=sys.stderr,
-    )
+    print("missing dependency; run: pip install azure-cosmos", file=sys.stderr)
     raise
 
 # StorageObjectTypes.cs - the document families that make up conversation history.
@@ -98,10 +94,18 @@ def connect(account_url: str, key: str | None):
     """AAD by default; key auth only if the caller explicitly supplies one.
 
     Foundry accounts in tenants with the safe-secrets policy have local auth
-    disabled, so AAD is the norm.
+    disabled, so AAD is the norm. azure-identity is imported lazily so that key
+    auth still works on machines where its native dependencies will not build.
     """
     if key:
         return CosmosClient(account_url, credential=key)
+    try:
+        from azure.identity import DefaultAzureCredential
+    except ImportError:
+        raise SystemExit(
+            "AAD auth needs azure-identity: pip install azure-identity\n"
+            "(or pass --key to use an account key instead)"
+        )
     return CosmosClient(account_url, credential=DefaultAzureCredential())
 
 
@@ -236,7 +240,7 @@ def cmd_restore(args) -> int:
         print("pass --dry-run to preview or --confirm to write", file=sys.stderr)
         return 2
 
-    client = connect(args.account, args.key)
+    client = None if args.dry_run else connect(args.account, args.key)
     written = 0
     by_container: dict[tuple[str, str], list[dict]] = {}
     for doc in docs:
