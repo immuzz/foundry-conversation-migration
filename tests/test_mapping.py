@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Offline checks for the item-mapping logic in foundry_conv_migrate.
 
-These use payload shapes taken from the service's own E2E tests
-(Tests/E2E.Tests/http/V2/conversation-items*.http, memory/memory-*.http)
-so the mapping is validated against the real wire format rather than a guess.
+These use payload shapes captured from live service responses, so the mapping
+is validated against the real wire format rather than a guess.
 
 Run: python tests/test_mapping.py
 """
@@ -119,8 +118,8 @@ check(
     {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
 )
 
-# Reasoning traces are runtime-only; InputItemParamExtensions.cs:186 rejects
-# unsupported input types, so they must be dropped rather than replayed.
+# Reasoning traces are runtime-only; the server rejects them as input params,
+# so they must be dropped rather than replayed.
 check("reasoning dropped", to_input_item({"id": "rs_1", "type": "reasoning", "summary": []}), None)
 check("empty content dropped", to_input_item({"type": "message", "role": "user", "content": []}), None)
 

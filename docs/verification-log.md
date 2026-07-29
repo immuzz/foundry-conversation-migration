@@ -51,11 +51,12 @@ Note the default list order is newest-first. Pass `order=asc` when exporting for
 
 ## 2. Conversation IDs are server-minted
 
-`CreateConversationBody` has no `id` property. `ConversationManager.cs:90` mints the ID
-unconditionally. Every create in this log returned a new ID; none could be supplied.
+The create request body has no `id` property, and supplying one is ignored — the
+server mints the ID unconditionally. Every create in this log returned a new ID;
+none could be supplied.
 
-Format is `{prefix}_{infix}{partitionKey}{entropy}` — 18 hex partition characters plus 32
-entropy characters (`IdGeneratorV2.NewId`).
+Observed format: `conv_` prefix plus a long opaque suffix (18 hex partition characters
+followed by 32 entropy characters), e.g. `conv_68b3...`.
 
 ---
 
@@ -108,9 +109,11 @@ ANSWER: I recommended staying in Baixa/Chiado and taking a day trip to Sintra.
 The recommendation was never made by this agent, in this project, or in this region. It
 came entirely from imported assistant items.
 
-Agent binding is per request. `ResponseStorageManager.cs:505-517` writes an
-`edge.agent2conversation` record at `responses.create`; nothing binds the agent at
-conversation-create time.
+Agent binding is per request. `conversations.create` accepts no agent field, and the
+conversation object returned on read carries no agent reference; the agent is supplied
+in the `agent_reference` property of each `responses.create` call. The same conversation
+was successfully driven by an agent in a different project and region without any
+rebind step.
 
 ---
 
@@ -177,3 +180,203 @@ Encountered while provisioning, useful for anyone reproducing this:
 - The Foundry account needs `properties.allowProjectManagement = true`; the project is a
   `Microsoft.CognitiveServices/accounts/projects` sub-resource at api-version
   `2025-04-01-preview`.
+
+---
+
+## 9. BYO Cosmos DB: setup, backup, and verified point-in-time restore
+
+Everything below was executed against a live Foundry project configured with
+bring-your-own Cosmos DB.
+
+### 9.1 Provisioning that worked
+
+```bash
+# resource providers must be registered first
+az provider register --namespace Microsoft.DocumentDB
+az provider register --namespace Microsoft.Storage
+az provider register --namespace Microsoft.Search
+
+# tenant policy blocks Cosmos accounts unless local auth is disabled
+az cosmosdb create -n <cosmos> -g <rg> \
+    --locations regionName=<region> failoverPriority=0 isZoneRedundant=False \
+    --disable-local-auth true
+```
+
+Three project connections are required. Categories matter:
+
+| Connection | `category` | Target |
+|---|---|---|
+| Cosmos | `CosmosDb` | `https://<acct>.documents.azure.com:443/` |
+| Storage | `AzureStorageAccount` | `https://<acct>.blob.core.windows.net/` |
+| Search | `CognitiveSearch` | `https://<svc>.search.windows.net` |
+
+Using `AzureBlob` for storage is rejected:
+
+```
+Connection 'byostorage' is AzureBlob but not AzureStorageAccount. Please verify the connection
+```
+
+Each is a `PUT` to
+`.../accounts/{acct}/projects/{proj}/connections/{name}?api-version=2025-04-01-preview`
+with `authType: AAD`.
+
+Then the capability hosts — account level first, then project level:
+
+```jsonc
+// PUT .../accounts/{acct}/capabilityHosts/agenthost?api-version=2025-04-01-preview
+{ "properties": { "capabilityHostKind": "Agents" } }
+
+// PUT .../accounts/{acct}/projects/{proj}/capabilityHosts/agenthost?api-version=2025-04-01-preview
+{ "properties": {
+    "capabilityHostKind": "Agents",
+    "threadStorageConnections": ["byocosmos"],
+    "storageConnections":       ["byostorage"],
+    "vectorStoreConnections":   ["byosearch"]
+} }
+```
+
+Supplying only `threadStorageConnections` fails:
+
+```
+Invalid connections configuration received. All connections must be provided, else omitted.
+```
+
+Project provisioning took ~90 seconds to reach `Succeeded`.
+
+### 9.2 Role assignments
+
+Granted to the **project's** system-assigned identity (not the account's):
+
+| Scope | Role |
+|---|---|
+| Cosmos account | `DocumentDB Account Contributor` (ARM — service creates the DB/containers) |
+| Cosmos account | Cosmos SQL built-in Data Contributor `00000000-0000-0000-0000-000000000002` |
+| Storage account | `Storage Blob Data Contributor` |
+| Search service | `Search Index Data Contributor`, `Search Service Contributor` |
+
+The Cosmos data-plane role is a *separate* assignment type:
+`az cosmosdb sql role assignment create`. Grant it to yourself as well, or the backup tool
+cannot read.
+
+### 9.3 What the service created
+
+```
+$ python foundry_cosmos_backup.py discover --account https://<acct>.documents.azure.com:443/
+enterprise_memory/<guid>-run-state-v1: conversation=1, edge.conversation2item=1,
+                                             edge.item2conversation=2, item=2
+    project_id: <account>@<project>@AML
+```
+
+Containers in `enterprise_memory`:
+
+| Container | Partition key |
+|---|---|
+| `<guid>-run-state-v1` | `/partition_id` |
+| `<guid>-thread-message-store` | `/thread_id` |
+| `<guid>-system-thread-message-store` | `/thread_id` |
+| `<guid>-agent-entity-store` | `/partition_key_value` |
+
+Conversation history lives in `-run-state-v1`. A raw item document:
+
+```jsonc
+{
+  "id": "msg_ZwRh9CKUnMAa8cmnJCn3VzAHTFi7aAXU",
+  "info": { "created_at": 1785363275583, "updated_at": 1785363275583, "deleted": false },
+  "object": {
+    "item_resource": {
+      "type": "message", "id": "msg_2d8c...ZwRh9CKUnMAa8cmnJCn3VzAHTFi7aAXU",
+      "role": "user",
+      "content": [{ "type": "input_text", "text": "..." }],
+      "status": "completed"
+    },
+    "partition_id": "2d8c532376314a2c00",
+    "project_id": "<account>@<project>@AML",
+    "object_type": "item"
+  },
+  "partition_id": "<account>@<project>@AML/2d8c532376314a2c00"
+}
+```
+
+Two corrections to what the API surface suggests:
+
+1. **`project_id` is `"<account>@<project>@AML"`**, not the project resource GUID.
+2. **`info.created_at` is a real per-document millisecond timestamp.** The REST API returns
+   no `created_at` on items, but the storage layer has always had one. BYO Cosmos is the
+   only way to recover true message-level chronology.
+
+### 9.4 Point-in-time restore, verified
+
+```
+# before
+user: BYO cosmos test: what is the capital of Portugal?
+assistant: Lisbon. (written directly, no model call)
+
+# backup
+$ python foundry_cosmos_backup.py backup --project-id "<acct>@<proj>@AML" --out byo-backup.json
+wrote byo-backup.json: 6 document(s)
+  conversation: 1
+  edge.conversation2item: 1
+  edge.item2conversation: 2
+  item: 2
+
+# destroy
+$ DELETE {endpoint}/openai/v1/conversations/conv_2d8c...
+{"object":"conversation.deleted","deleted":true,"id":"conv_2d8c..."}
+$ GET {endpoint}/openai/v1/conversations/conv_2d8c...
+HTTP 404
+
+# restore
+$ python foundry_cosmos_backup.py restore --in byo-backup.json --confirm
+upserted 6 document(s) into enterprise_memory/<guid>-run-state-v1
+
+# after
+$ GET {endpoint}/openai/v1/conversations/conv_2d8c...
+{"id":"conv_2d8c532376314a2c00iv6NZ...","object":"conversation",
+ "metadata":{"byo_test":"true"},"created_at":1785363275}
+user: BYO cosmos test: what is the capital of Portugal?
+assistant: Lisbon. (written directly, no model call)
+```
+
+The **same conversation ID** came back, with the same items and metadata. Then an agent
+was pointed at the restored conversation:
+
+```
+POST {endpoint}/openai/v1/responses
+  agent_reference: byoagent-5dca8d87 v1
+  conversation:    conv_2d8c...
+  input:           "Which city did you just name, and what country is it in?"
+
+status: completed
+"I named Lisbon, which is in Portugal."
+```
+
+The agent answered from the restored assistant message. This is a working point-in-time
+restore of deleted conversation history, with full ID fidelity.
+
+### 9.5 Recovered timestamps
+
+```
+$ python foundry_cosmos_backup.py timeline --in byo-backup.json
+2026-07-29 22:14:35.583Z  user        BYO cosmos test: what is the capital of Portugal?
+2026-07-29 22:14:35.583Z  assistant   Lisbon. (written directly, no model call)
+
+2 item(s) with true per-message timestamps
+```
+
+### 9.6 Enabling BYO on an existing project does not migrate data
+
+The capability host was added to a project that already had agents and conversations in
+the multi-tenant store. Immediately afterwards:
+
+```
+GET {endpoint}/agents?api-version=v1
+HTTP 424 invalid_configuration
+"Listing agents timed out after 8s while reading the agent index. This usually indicates
+ the project's bring-your-own Cosmos DB endpoint is unreachable or misconfigured."
+
+# after the store warmed up
+GET {endpoint}/agents?api-version=v1  ->  0 agents
+```
+
+The pre-existing agents were gone from the API's view — they live in the multi-tenant
+store, and nothing migrates them. **Configure BYO Cosmos at project creation time.**

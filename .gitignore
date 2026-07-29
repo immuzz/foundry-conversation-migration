@@ -9,3 +9,6 @@ seeded.json
 *map.json
 cosmos_backup.json
 *.log
+byo-backup.json
+byo_conv_id.txt
+*backup.json

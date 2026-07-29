@@ -5,10 +5,11 @@
 # because tenant policy (safe secrets standard) requires disableLocalAuth,
 # which the convenience command does not expose.
 #
-# Run:  powershell -ExecutionPolicy Bypass -File provision.ps1
+# Run:  powershell -ExecutionPolicy Bypass -File provision.ps1 -Subscription <sub-id>
 
 param(
-    [string]$Subscription = "1dff39f4-41b0-4b4f-b8e6-bb090c2507b4",
+    [Parameter(Mandatory = $true)]
+    [string]$Subscription,
     [string]$SourceRegion = "eastus2",
     [string]$TargetRegion = "swedencentral",
     [string]$Model        = "gpt-5-mini",

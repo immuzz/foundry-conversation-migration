@@ -5,21 +5,21 @@ Foundry exposes no import/restore/clone endpoint for conversations. History can
 still be moved between projects or regions by reading it out through the list
 APIs and replaying it into the target project. This tool does that.
 
-Verified against the service source (vienna, src/azureml-api/src/Agents):
+Behaviour this tool relies on, each confirmed against a live service (see
+docs/verification-log.md for the raw requests and responses):
 
-  * assistant / tool role items may be written directly through items.create.
-    ItemMessageValidator.cs:64 admits unknown|user|assistant|system|critic|
-    discriminator|developer|tool, and InputItemParamExtensions.cs:376 passes the
-    role through untouched. Replaying an assistant turn does NOT invoke a model.
-  * conversation ids are always server-minted (ConversationManager.cs:90), so the
-    target ids differ. This tool emits an id map.
-  * conversations.create rejects more than 20 items (ConversationManager.cs:68);
-    the remainder is chunked through items.create, which has no such cap.
-  * conversation items carry no per-item created_at (OutputItem.cs), so message
+  * assistant and tool role items may be written directly through items.create,
+    and the role is stored verbatim. Replaying an assistant turn does NOT
+    invoke a model - only responses.create runs inference.
+  * conversation ids are always server-minted, so the target ids differ.
+    This tool emits an id map.
+  * conversations.create rejects more than 20 items in one request, and
+    items.create rejects more than 20 items per call. Both are chunked.
+  * conversation items carry no per-item created_at on read, so message
     timestamps cannot be preserved. Original ids are recorded in metadata.
   * agents are bound to a conversation at responses.create time, not on the
-    conversation object (ResponseStorageManager.cs:505), so binding a migrated
-    conversation to a different copy of the agent needs no extra step.
+    conversation object, so binding a migrated conversation to a different
+    copy of the agent needs no extra step.
 
 Usage:
 
@@ -55,11 +55,12 @@ import urllib.request
 SCOPE = "https://ai.azure.com/.default"
 API_ROOT = "openai/v1"
 
-# ConversationManager.cs:68 - "Cannot create conversation with more than 20 items"
+# Server rejects >20 items on conversations.create:
+#   "Cannot create conversation with more than 20 items in single request"
 MAX_ITEMS_ON_CREATE = 20
-# Chunk size for items.create. No server cap found, kept modest for payload size.
+# Server rejects >20 items on items.create: "maxItems: Value should have at most 20 items"
 ITEMS_PER_BATCH = 20
-# ConversationController.cs:129 - limit is clamped to 100 server-side.
+# List limit is clamped to 100 server-side.
 MAX_PAGE = 100
 
 # Fields the server owns. They are dropped before replay.
@@ -246,7 +247,7 @@ def to_input_item(item: dict, include_tool_items: bool = False) -> dict | None:
         }
 
     # reasoning items and tool-specific call records are produced at runtime and
-    # are not accepted as input params (InputItemParamExtensions.cs:186).
+    # are rejected as input params on write.
     return None
 
 

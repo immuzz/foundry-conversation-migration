@@ -5,9 +5,8 @@ conversation contains genuine model-generated assistant items, then appends a
 tool-call pair directly so the export/import path is exercised against every
 replayable item type.
 
-Request shapes are taken from the service's own E2E tests, not inferred:
-  agent create  -> Tests/E2E.Tests/http/V2/agentEndpoint/endpoint-update.http:30-40
-  responses     -> Tests/E2E.Tests/http/V2/promptAgents/basic-tool-choice.http:590-608
+Request shapes are the ones the live service accepts; see
+docs/verification-log.md for the recorded requests and responses.
 
 Usage:
     python seed_history.py --endpoint <project-endpoint> --model gpt-5-mini --turns 6

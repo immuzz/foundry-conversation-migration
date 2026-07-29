@@ -46,7 +46,7 @@ def store_items(conv_id: str, items: list) -> list:
         rec["id"] = new_id("msg" if item.get("type", "message") == "message" else "item")
         rec["object"] = "conversation.item"
         rec.setdefault("status", "completed")
-        # deliberately no created_at - matches OutputItem.cs
+        # deliberately no created_at - matches the real server response
         stored.append(rec)
     CONVERSATIONS[conv_id]["items"].extend(stored)
     return stored
@@ -157,7 +157,7 @@ def seed(n_items: int) -> str:
     """Create a source conversation with a realistic mixed transcript."""
     cid = new_id("conv")
     CONVERSATIONS[cid] = {"id": cid, "created_at": 1699990000,
-                          "metadata": {"env": "staging", "team": "sentara"}, "items": []}
+                          "metadata": {"env": "staging", "team": "contoso"}, "items": []}
     items = []
     for i in range(n_items // 2):
         items.append({"type": "message", "role": "user",

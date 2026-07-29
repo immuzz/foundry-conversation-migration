@@ -6,35 +6,42 @@ configuration the Agent service routes conversation entity reads and writes to
 the customer's own Cosmos account, which means the raw documents are visible to
 the customer and can be dumped and re-loaded.
 
-Code evidence for the BYO routing and document shape (Vienna / azureml-api):
+Document layout, observed live against a real BYO Cosmos account (see
+docs/verification-log.md for the raw documents):
 
-  Services/Clients/Entities/ScopeByoEntityClientProvider.cs:62-77
-      Swaps IEntityClient<PartitionKey> for a customer-owned Cosmos account when
-      IByoOptionsProvider.TryGetByoCosmosDbOptionsAsync returns options; falls
-      back to the multi-tenant client otherwise. ConversationStorageProvider
-      consumes that same IEntityClient, so conversation documents land in the
-      BYO account.
+  Database: enterprise_memory
+      Fixed database name the Agent service uses inside the customer account.
 
-  Services/Storage/V2/ConversationStorageProvider.cs:40
-      PartitionKeyPaths = [ "/object/project_id", "/object/partition_id" ]
+  Container: <project-internal-guid>-run-state-v1
+      Conversations, items, responses and their edges all live here. Sibling
+      containers (-thread-message-store, -agent-entity-store) belong to the
+      older Assistants/threads surface and are not conversation history.
 
-  Services/Storage/StorageConstants.cs:9,14
-      ProjectIdMetadataKey = "project_id"; PartitionIdMetadataKey = "partition_id"
+  Partition key: /partition_id  (single hash key, top level)
+      Value is "<project_id>/<conversation partition>", e.g.
+      "myaccount@myproject@AML/2d8c532376314a2c00".
 
-  Services/Storage/V2/Models/StorageObjectTypes.cs
+  project_id format: "<account-name>@<project-name>@AML"
+      NOT the project resource GUID. `discover` prints the real values.
+
+  object_type values seen:
       conversation, item, response, edge.conversation2item, edge.item2conversation,
       edge.conversation2response, edge.agent2conversation
 
-  Services/Storage/V2/Models/Entity.cs + EntityRef.cs + EntityInfo.cs
-      Envelope: { id, info: { created_at, updated_at, deleted }, metadata,
-                  partition_id, object: { ... project_id, object_type ... } }
+  Envelope shape:
+      { id, info: { created_at, updated_at, deleted }, metadata,
+        partition_id, object: { id, project_id, partition_id, object_type, ... } }
+
+  NOTE: info.created_at is a real per-document millisecond timestamp. The REST
+  API does not return per-item timestamps, but they exist here. This is the one
+  way to recover true message-level chronology.
 
 IMPORTANT SCOPE LIMIT
 ---------------------
 Restoring into a *different* project or region from raw Cosmos documents is NOT
-supported and this tool refuses to do it. project_id is embedded both in the
-document body and in the partition key, and the edge.* documents encode entity
-ids that would all have to be rewritten consistently. Use foundry_conv_migrate.py
+supported and this tool refuses to do it. project_id is embedded in the document
+body AND in the partition key value, and the edge.* documents encode entity ids
+that would all have to be rewritten consistently. Use foundry_conv_migrate.py
 for cross-project and cross-region moves; it goes through the public API and lets
 the service mint its own ids.
 
@@ -42,12 +49,12 @@ What this tool is good for:
   * point-in-time backup of conversation history you own
   * restore into the SAME project after accidental deletion
   * offline audit / retention / eDiscovery over raw history
+  * recovering true per-message timestamps, which the REST API does not expose
 
-Verification status: the document shapes and partition keys below are read
-directly from the service source. This tool has NOT been executed against a live
-BYO Cosmos account, because provisioning one was out of scope for the
-verification run. Treat `backup` as safe (read-only) and dry-run `restore`
-before trusting it.
+Verification status: discover and backup have been run against a live
+BYO-Cosmos-configured Foundry project. restore has been exercised as a
+round trip (delete then restore) in the same project. Treat `backup` as safe
+(read-only) and always `--dry-run` a restore first.
 
 Usage:
     pip install azure-cosmos azure-identity
@@ -73,7 +80,7 @@ except ImportError:  # pragma: no cover - dependency guard
     print("missing dependency; run: pip install azure-cosmos", file=sys.stderr)
     raise
 
-# StorageObjectTypes.cs - the document families that make up conversation history.
+# The document families that make up conversation history.
 CONVERSATION_OBJECT_TYPES = [
     "conversation",
     "item",
@@ -84,10 +91,9 @@ CONVERSATION_OBJECT_TYPES = [
     "edge.agent2conversation",
 ]
 
-# StorageConstants.cs:9,14 - these live under the "object" property, and the
-# container partition key is composite over both.
+# project_id lives under the "object" property. The container partition key is
+# the TOP-LEVEL /partition_id, whose value is "<project_id>/<conversation part>".
 PROJECT_ID_PATH = "object.project_id"
-PARTITION_ID_PATH = "object.partition_id"
 
 
 def connect(account_url: str, key: str | None):
@@ -137,6 +143,21 @@ def container_has_conversation_docs(container) -> Counter:
     return counts
 
 
+def project_ids_in(container) -> list[str]:
+    """Distinct project_id values present in a container."""
+    try:
+        rows = container.query_items(
+            query=(
+                "SELECT DISTINCT VALUE c.object.project_id FROM c "
+                "WHERE IS_DEFINED(c.object.project_id)"
+            ),
+            enable_cross_partition_query=True,
+        )
+        return sorted(str(r) for r in rows)
+    except cosmos_exceptions.CosmosHttpResponseError:
+        return []
+
+
 def cmd_discover(args) -> int:
     client = connect(args.account, args.key)
     found = False
@@ -146,6 +167,8 @@ def cmd_discover(args) -> int:
             found = True
             summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
             print(f"{db_name}/{c_name}: {summary}")
+            for pid in project_ids_in(container):
+                print(f"    project_id: {pid}")
     if not found:
         print(
             "no conversation entity documents found.\n"
@@ -154,6 +177,10 @@ def cmd_discover(args) -> int:
             file=sys.stderr,
         )
         return 1
+    print(
+        "\npass one of the project_id values above to `backup --project-id`",
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -162,8 +189,7 @@ def cmd_backup(args) -> int:
     docs: list[dict] = []
     counts: Counter = Counter()
 
-    # Container names are resolved at runtime by the service via
-    # CosmosEntityClientOptions.GetOptionsForObject and DatabaseNameOverrides,
+    # Container names are resolved at runtime by the service and are not fixed,
     # so they are discovered here rather than hardcoded.
     targets = []
     if args.database and args.container:
@@ -224,8 +250,8 @@ def cmd_restore(args) -> int:
             "refusing to restore into a different project.\n"
             f"  backup project_id: {backup_project}\n"
             f"  requested project_id: {args.project_id}\n\n"
-            "project_id is embedded in both the document body and the composite "
-            "partition key (/object/project_id, /object/partition_id), and the "
+            "project_id is embedded in both the document body and the partition "
+            "key value (/partition_id = '<project_id>/<partition>'), and the "
             "edge.* documents reference entity ids that would all need rewriting "
             "consistently. Rewriting them by hand risks a corrupt, partially "
             "linked conversation graph.\n\n"
@@ -268,6 +294,60 @@ def cmd_restore(args) -> int:
     return 0
 
 
+def cmd_timeline(args) -> int:
+    """Reconstruct a conversation with true per-message timestamps.
+
+    The REST API returns no created_at on conversation items. The raw documents
+    do carry info.created_at, so a BYO Cosmos account is the only way to recover
+    real message-level chronology.
+    """
+    with open(args.infile, encoding="utf-8") as fh:
+        bundle = json.load(fh)
+
+    rows = []
+    for doc in bundle.get("documents", []):
+        obj = doc.get("object", {})
+        if obj.get("object_type") != "item":
+            continue
+        res = obj.get("item_resource", {})
+        if args.conversation and args.conversation not in doc.get("partition_id", ""):
+            continue
+        text = " ".join(
+            part.get("text", "")
+            for part in res.get("content", []) or []
+            if isinstance(part, dict) and part.get("text")
+        )
+        rows.append(
+            {
+                "created_at_ms": doc.get("info", {}).get("created_at"),
+                "id": res.get("id") or obj.get("id") or doc.get("id"),
+                "type": res.get("type"),
+                "role": res.get("role"),
+                "text": text,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["created_at_ms"] or 0))
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    for r in rows:
+        ms = r["created_at_ms"]
+        stamp = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ms / 1000))
+            + f".{ms % 1000:03d}Z"
+            if ms
+            else "(no timestamp)"
+        )
+        body = r["text"] if len(r["text"]) <= 90 else r["text"][:87] + "..."
+        print(f"{stamp}  {str(r['role'] or r['type']):<10}  {body}")
+
+    print(f"\n{len(rows)} item(s) with true per-message timestamps", file=sys.stderr)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Backup/restore Foundry conversation history from a BYO Cosmos DB account.",
@@ -298,6 +378,15 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--confirm", action="store_true")
     p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser(
+        "timeline",
+        help="print a backup as a time-ordered transcript with real per-message timestamps",
+    )
+    p.add_argument("--in", dest="infile", required=True)
+    p.add_argument("--conversation", help="filter to one conversation partition")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_timeline)
 
     args = ap.parse_args()
     return args.func(args)
