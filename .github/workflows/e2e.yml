@@ -1,0 +1,110 @@
+name: Foundry conversation migration E2E
+
+# Stands up two Foundry projects in two regions, seeds a real agent conversation,
+# migrates it, verifies it, then tears everything down. Runs unattended so the
+# verification does not depend on anyone's laptop staying open.
+#
+# Auth uses Azure OIDC federated credentials - no client secret is stored.
+# Required repository secrets:
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_region:
+        description: Source region
+        default: eastus2
+      target_region:
+        description: Target region
+        default: swedencentral
+      model:
+        description: Model deployment name
+        default: gpt-5-mini
+      teardown:
+        description: Delete resource groups afterwards
+        type: boolean
+        default: true
+  schedule:
+    # Weekly drift check: the regional validation skew this repo documents is
+    # exactly the sort of thing that changes without notice.
+    - cron: "0 6 * * 1"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Item mapping tests
+        run: python tests/test_mapping.py
+      - name: Round trip against the mock service
+        run: |
+          python tests/mock_foundry.py 8099 503 &
+          sleep 2
+          export FOUNDRY_TOKEN=mock
+          python foundry_conv_migrate.py export \
+            --endpoint http://127.0.0.1:8099 --all --out mock_history.json
+          python foundry_conv_migrate.py import \
+            --endpoint http://127.0.0.1:8099 --in mock_history.json --map mock_map.json
+          python foundry_conv_migrate.py verify \
+            --endpoint http://127.0.0.1:8099 --in mock_history.json --map mock_map.json
+
+  live-e2e:
+    runs-on: ubuntu-latest
+    needs: offline-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Provision two Foundry projects
+        shell: pwsh
+        run: |
+          ./provision.ps1 `
+            -Subscription "${{ secrets.AZURE_SUBSCRIPTION_ID }}" `
+            -SourceRegion "${{ inputs.source_region || 'eastus2' }}" `
+            -TargetRegion "${{ inputs.target_region || 'swedencentral' }}" `
+            -Model "${{ inputs.model || 'gpt-5-mini' }}"
+
+      - name: Seed source conversation
+        run: |
+          SRC=$(python -c "import json;print(json.load(open('endpoints.json'))['source_endpoint'])")
+          python seed_history.py --endpoint "$SRC" --model "${{ inputs.model || 'gpt-5-mini' }}" --turns 6
+
+      - name: Export, import, verify
+        run: |
+          SRC=$(python -c "import json;print(json.load(open('endpoints.json'))['source_endpoint'])")
+          DST=$(python -c "import json;print(json.load(open('endpoints.json'))['target_endpoint'])")
+          python foundry_conv_migrate.py export --endpoint "$SRC" --all --out history.json
+          python foundry_conv_migrate.py import --endpoint "$DST" --in history.json --map idmap.json
+          python foundry_conv_migrate.py verify --endpoint "$DST" --in history.json --map idmap.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migration-artifacts
+          path: |
+            endpoints.json
+            history.json
+            idmap.json
+            seeded.json
+
+      - name: Tear down
+        if: always() && (inputs.teardown != false)
+        run: |
+          for RG in $(python -c "import json;d=json.load(open('endpoints.json'));print(d['source_rg'],d['target_rg'])"); do
+            az group delete -n "$RG" --yes --no-wait || true
+          done

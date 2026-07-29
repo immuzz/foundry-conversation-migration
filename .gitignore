@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+
+# Local run artifacts - these contain real conversation content and endpoint names.
+endpoints.json
+seeded.json
+*history*.json
+*idmap*.json
+*map.json
+cosmos_backup.json
+*.log
